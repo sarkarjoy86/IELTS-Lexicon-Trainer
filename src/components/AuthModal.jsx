@@ -59,9 +59,15 @@ export default function AuthModal({
     setInfoMsg('');
     setBusy(true);
     try {
-      const user = await signInWithGoogleAccount();
-      onUserUpdated?.(user);
-      onClose?.();
+      const res = await signInWithGoogleAccount();
+      if (res?.redirected) {
+        setInfoMsg('Redirecting to Google Sign-In...');
+        return;
+      }
+      if (res?.user) {
+        onUserUpdated?.(res.user);
+        onClose?.();
+      }
     } catch (err) {
       setErrorMsg(formatFirebaseError(err));
     } finally {

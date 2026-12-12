@@ -9,6 +9,8 @@ import {
   browserLocalPersistence,
   GoogleAuthProvider,
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
   sendEmailVerification,
@@ -81,6 +83,15 @@ export function subscribeToAuthChanges(callback) {
     callback(null);
     return () => {};
   }
+  // Complete any pending Google Redirect sign-in seamlessly on page return
+  getRedirectResult(auth)
+    .then((result) => {
+      if (result?.user) {
+        ensureUserProfileDoc(result.user).catch(() => {});
+      }
+    })
+    .catch(() => {});
+
   return onAuthStateChanged(auth, (user) => {
     callback(user);
   });
@@ -90,9 +101,21 @@ export async function signInWithGoogleAccount() {
   if (!auth || !googleProvider) {
     throw new Error('Firebase is not configured yet. Add VITE_FIREBASE_* keys in .env / Vercel.');
   }
-  const cred = await signInWithPopup(auth, googleProvider);
-  await ensureUserProfileDoc(cred.user);
-  return cred.user;
+  try {
+    const cred = await signInWithPopup(auth, googleProvider);
+    await ensureUserProfileDoc(cred.user);
+    return { user: cred.user, redirected: false };
+  } catch (err) {
+    // If browser blocks popups (Chrome/Brave/Safari/Mobile), automatically use full-page redirect
+    if (
+      err?.code === 'auth/popup-blocked' ||
+      err?.code === 'auth/operation-not-supported-in-this-environment'
+    ) {
+      await signInWithRedirect(auth, googleProvider);
+      return { user: null, redirected: true };
+    }
+    throw err;
+  }
 }
 
 export async function registerWithEmail({ fullName, email, password }) {
