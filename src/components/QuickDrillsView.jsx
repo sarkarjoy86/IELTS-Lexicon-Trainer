@@ -10,7 +10,6 @@ import {
   Sparkles,
   ArrowRight,
 } from 'lucide-react';
-import { VOCABULARY } from '../data/vocabulary';
 import { speakWord } from '../utils/speechEngine';
 
 function pickRandom(arr, count) {
@@ -113,6 +112,7 @@ function createMissingLetterPuzzle(word) {
 }
 
 export default function QuickDrillsView({
+  allVocabulary,
   settings,
   onRecordAttempt,
   onOpenAiCoach,
@@ -126,7 +126,7 @@ export default function QuickDrillsView({
   const [mcqScore, setMcqScore] = useState({ right: 0, total: 0 });
 
   const nextMcqQuestion = useCallback(() => {
-    const pool = VOCABULARY.filter((v) => v.word.length >= 5);
+    const pool = allVocabulary.filter((v) => v.word.length >= 5);
     const chosen = pool[Math.floor(Math.random() * pool.length)];
     setMcqItem(chosen);
     setMcqOptions(generateMisspellingDecoys(chosen.word));
@@ -134,7 +134,7 @@ export default function QuickDrillsView({
     if (settings.autoPlayAudio) {
       speakWord(chosen.word, { accent: settings.accent, rate: settings.rate });
     }
-  }, [settings.accent, settings.autoPlayAudio, settings.rate]);
+  }, [allVocabulary, settings.accent, settings.autoPlayAudio, settings.rate]);
 
   // --- 2. MISSING-LETTER DRILL STATE ---
   const [missingItem, setMissingItem] = useState(null);
@@ -143,7 +143,7 @@ export default function QuickDrillsView({
   const [missingChecked, setMissingChecked] = useState(null);
 
   const nextMissingPuzzle = useCallback(() => {
-    const pool = VOCABULARY.filter((v) => v.word.length >= 6 && !v.word.includes(' '));
+    const pool = allVocabulary.filter((v) => v.word.length >= 6 && !v.word.includes(' '));
     const chosen = pool[Math.floor(Math.random() * pool.length)];
     setMissingItem(chosen);
     setPuzzle(createMissingLetterPuzzle(chosen.word));
@@ -152,7 +152,7 @@ export default function QuickDrillsView({
     if (settings.autoPlayAudio) {
       speakWord(chosen.word, { accent: settings.accent, rate: settings.rate });
     }
-  }, [settings.accent, settings.autoPlayAudio, settings.rate]);
+  }, [allVocabulary, settings.accent, settings.autoPlayAudio, settings.rate]);
 
   // --- 3. AUDIO-TO-SPELLING MATCHING GAME STATE ---
   const [matchPairs, setMatchPairs] = useState([]);
@@ -162,13 +162,13 @@ export default function QuickDrillsView({
   const [wrongFlashId, setWrongFlashId] = useState(null);
 
   const initMatchBoard = useCallback(() => {
-    const six = pickRandom(VOCABULARY, 6);
+    const six = pickRandom(allVocabulary, 6);
     setMatchPairs(six);
     setShuffledWords(pickRandom(six, 6));
     setSelectedAudioId(null);
     setMatchedIds([]);
     setWrongFlashId(null);
-  }, []);
+  }, [allVocabulary]);
 
   useEffect(() => {
     if (activeDrill === 'mcq' && !mcqItem) nextMcqQuestion();

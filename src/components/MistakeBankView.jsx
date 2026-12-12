@@ -8,12 +8,12 @@ import {
   Trash2,
   Clock,
 } from 'lucide-react';
-import { VOCABULARY } from '../data/vocabulary';
 import { computeCharDiff } from '../utils/spellingEngine';
 import { speakWord } from '../utils/speechEngine';
 import CharDiffVisualizer from './CharDiffVisualizer';
 
 export default function MistakeBankView({
+  allVocabulary,
   wordStats,
   mistakeHistory,
   settings,
@@ -22,9 +22,9 @@ export default function MistakeBankView({
   onClearMistake,
   onToggleMastered,
 }) {
-  const activeMistakeWords = VOCABULARY.filter(
-    (v) => (wordStats[v.id]?.wrong || 0) > 0 && !wordStats[v.id]?.mastered
-  ).sort((a, b) => (wordStats[b.id]?.wrong || 0) - (wordStats[a.id]?.wrong || 0));
+  const activeMistakeWords = allVocabulary
+    .filter((v) => (wordStats[v.id]?.wrong || 0) > 0 && !wordStats[v.id]?.mastered)
+    .sort((a, b) => (wordStats[b.id]?.wrong || 0) - (wordStats[a.id]?.wrong || 0));
 
   return (
     <div className="space-y-5">

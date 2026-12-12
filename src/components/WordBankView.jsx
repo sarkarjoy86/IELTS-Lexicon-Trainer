@@ -13,8 +13,8 @@ import {
   Eye,
   EyeOff,
   X,
+  FileSpreadsheet,
 } from 'lucide-react';
-import { CATEGORIES, VOCABULARY } from '../data/vocabulary';
 import { speakWord } from '../utils/speechEngine';
 
 const STATUS_FILTERS = [
@@ -23,33 +23,34 @@ const STATUS_FILTERS = [
   { id: 'mastered', label: 'Mastered' },
   { id: 'bookmarked', label: 'Bookmarked / Hard' },
   { id: 'misspelled', label: 'Frequently Misspelled' },
+  { id: 'custom', label: 'My Personal Words' },
 ];
 
 export default function WordBankView({
+  allVocabulary,
+  allCategories,
   wordStats,
   settings,
   onToggleBookmark,
   onToggleMastered,
   onOpenAiCoach,
   onStartDictation,
+  onOpenCustomImporter,
 }) {
   const [selectedCategory, setSelectedCategory] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [speakingId, setSpeakingId] = useState(null);
 
-  // Mobile-friendly study view mode: 'cards' (grid/list) or 'flashcard' (swipe/tap deck)
   const [studyLayout, setStudyLayout] = useState('cards');
   const [deckIndex, setDeckIndex] = useState(0);
   const [hideSpellingInDeck, setHideSpellingInDeck] = useState(false);
   const [revealedInDeck, setRevealedInDeck] = useState(false);
-
-  // Touch swipe tracking for mobile flashcard deck
   const [touchStartX, setTouchStartX] = useState(null);
 
   const filteredWords = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return VOCABULARY.filter((item) => {
+    return allVocabulary.filter((item) => {
       if (selectedCategory !== 'all' && item.categoryId !== selectedCategory) {
         return false;
       }
@@ -58,6 +59,7 @@ export default function WordBankView({
       if (statusFilter === 'mastered' && !st?.mastered) return false;
       if (statusFilter === 'bookmarked' && !st?.bookmarked && item.difficulty !== 'hard') return false;
       if (statusFilter === 'misspelled' && !(st?.wrong > 0)) return false;
+      if (statusFilter === 'custom' && !item.isCustom) return false;
 
       if (q) {
         const inWord = item.word.toLowerCase().includes(q);
@@ -67,9 +69,8 @@ export default function WordBankView({
       }
       return true;
     });
-  }, [selectedCategory, statusFilter, searchQuery, wordStats]);
+  }, [allVocabulary, selectedCategory, statusFilter, searchQuery, wordStats]);
 
-  // Keep deck index valid when filters change
   const safeDeckIndex = filteredWords.length > 0 ? Math.min(deckIndex, filteredWords.length - 1) : 0;
   const currentDeckWord = filteredWords[safeDeckIndex] || null;
 
@@ -105,8 +106,8 @@ export default function WordBankView({
 
   const activeCategoryMeta =
     selectedCategory === 'all'
-      ? { name: 'All 37 IELTS Categories', wordCount: VOCABULARY.length }
-      : CATEGORIES.find((c) => c.id === selectedCategory);
+      ? { name: `All ${allCategories.length} Categories`, wordCount: allVocabulary.length }
+      : allCategories.find((c) => c.id === selectedCategory);
 
   return (
     <div className="flex flex-col lg:flex-row gap-5">
@@ -114,10 +115,10 @@ export default function WordBankView({
       <aside className="hidden lg:flex lg:flex-col w-68 shrink-0 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 p-3 max-h-[calc(100vh-7.5rem)] sticky top-20">
         <div className="px-2 py-1.5 mb-2 flex items-center justify-between">
           <span className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-            37 Handout Categories
+            {allCategories.length} Categories
           </span>
           <span className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400">
-            {VOCABULARY.length} items
+            {allVocabulary.length} items
           </span>
         </div>
 
@@ -135,11 +136,11 @@ export default function WordBankView({
             }`}
           >
             <span>All Categories</span>
-            <span className="opacity-80">{VOCABULARY.length}</span>
+            <span className="opacity-80">{allVocabulary.length}</span>
           </button>
 
-          {CATEGORIES.map((cat) => {
-            const catWords = VOCABULARY.filter((w) => w.categoryId === cat.id);
+          {allCategories.map((cat) => {
+            const catWords = allVocabulary.filter((w) => w.categoryId === cat.id);
             const mastered = catWords.filter((w) => wordStats[w.id]?.mastered).length;
             const isSelected = selectedCategory === cat.id;
 
@@ -171,7 +172,6 @@ export default function WordBankView({
 
       {/* MAIN STUDY CONTENT (PC + MOBILE) */}
       <div className="flex-1 min-w-0 space-y-4">
-        {/* Top Search, Mobile Category Selector & Filter Controls */}
         <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 p-3.5 sm:p-4 space-y-3">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
@@ -183,8 +183,16 @@ export default function WordBankView({
               </p>
             </div>
 
-            <div className="flex items-center gap-2">
-              {/* Toggle Grid vs Swipeable Deck */}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={onOpenCustomImporter}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-2xs transition cursor-pointer"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                + Paste Excel / Words
+              </button>
+
               <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-800 p-1">
                 <button
                   type="button"
@@ -214,7 +222,7 @@ export default function WordBankView({
                 type="button"
                 onClick={() =>
                   onStartDictation({
-                    mode: selectedCategory === 'all' ? 'mix' : 'category',
+                    mode: selectedCategory === 'all' ? 'smart_mission' : 'category',
                     categoryId: selectedCategory,
                   })
                 }
@@ -226,7 +234,6 @@ export default function WordBankView({
             </div>
           </div>
 
-          {/* Search Input + Mobile Category Dropdown */}
           <div className="flex flex-col sm:flex-row gap-2.5">
             <div className="relative flex-1">
               <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -237,7 +244,7 @@ export default function WordBankView({
                   setSearchQuery(e.target.value);
                   setDeckIndex(0);
                 }}
-                placeholder="Search any of the ~1,200 IELTS words, categories, or US/UK variants..."
+                placeholder="Search any of the ~1,200+ IELTS or personal words, categories, or US/UK variants..."
                 className="w-full pl-9 pr-8 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500"
               />
               {searchQuery && (
@@ -251,7 +258,6 @@ export default function WordBankView({
               )}
             </div>
 
-            {/* Mobile-Only Category Picker */}
             <div className="lg:hidden">
               <select
                 value={selectedCategory}
@@ -262,8 +268,8 @@ export default function WordBankView({
                 aria-label="Select IELTS vocabulary category"
                 className="w-full py-2.5 px-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-sm font-medium text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
               >
-                <option value="all">All 37 Categories ({VOCABULARY.length})</option>
-                {CATEGORIES.map((cat) => (
+                <option value="all">All {allCategories.length} Categories ({allVocabulary.length})</option>
+                {allCategories.map((cat) => (
                   <option key={cat.id} value={cat.id}>
                     {cat.name} ({cat.wordCount})
                   </option>
@@ -272,7 +278,6 @@ export default function WordBankView({
             </div>
           </div>
 
-          {/* Filter Pills */}
           <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-scrollbar">
             {STATUS_FILTERS.map((f) => (
               <button
@@ -294,26 +299,36 @@ export default function WordBankView({
           </div>
         </div>
 
-        {/* EMPTY STATE */}
         {filteredWords.length === 0 ? (
-          <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 p-10 text-center space-y-2">
+          <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 p-10 text-center space-y-2.5">
             <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
-              No vocabulary entries match this filter.
+              {statusFilter === 'custom'
+                ? 'You have not added any personal custom words yet.'
+                : 'No vocabulary entries match this filter.'}
             </p>
-            <button
-              type="button"
-              onClick={() => {
-                setSearchQuery('');
-                setStatusFilter('all');
-                setSelectedCategory('all');
-              }}
-              className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
-            >
-              Reset all filters
-            </button>
+            {statusFilter === 'custom' ? (
+              <button
+                type="button"
+                onClick={onOpenCustomImporter}
+                className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold cursor-pointer"
+              >
+                + Paste Words from Excel / Word
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  setStatusFilter('all');
+                  setSelectedCategory('all');
+                }}
+                className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+              >
+                Reset all filters
+              </button>
+            )}
           </div>
         ) : studyLayout === 'flashcard' && currentDeckWord ? (
-          /* SWIPEABLE / ERGONOMIC FLASHCARD DECK VIEW */
           <div
             onTouchStart={(e) => setTouchStartX(e.changedTouches[0].screenX)}
             onTouchEnd={(e) => {
@@ -363,7 +378,7 @@ export default function WordBankView({
               {hideSpellingInDeck && !revealedInDeck ? (
                 <div className="space-y-2">
                   <p className="text-sm text-slate-500 dark:text-slate-400">
-                    Listen & visualize the spelling before revealing
+                    Listen &amp; visualize the spelling before revealing
                   </p>
                   <button
                     type="button"
@@ -380,7 +395,8 @@ export default function WordBankView({
                   </div>
                   {currentDeckWord.variants?.length > 0 && (
                     <p className="text-xs text-slate-500 dark:text-slate-400">
-                      Accepted US/Variant: <span className="font-mono-code">{currentDeckWord.variants.join(', ')}</span>
+                      Accepted US/Variant:{' '}
+                      <span className="font-mono-code">{currentDeckWord.variants.join(', ')}</span>
                     </p>
                   )}
                   {currentDeckWord.tip && (
@@ -392,7 +408,6 @@ export default function WordBankView({
               )}
             </div>
 
-            {/* Deck Action Bar (Thumb-Friendly for Mobile) */}
             <div className="grid grid-cols-5 gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
               <button
                 type="button"
@@ -447,12 +462,8 @@ export default function WordBankView({
                 <span className="text-[10px] font-semibold mt-0.5">Next</span>
               </button>
             </div>
-            <p className="text-center text-[11px] text-slate-400 sm:hidden">
-              Tip: Swipe left or right on the card to navigate
-            </p>
           </div>
         ) : (
-          /* MULTI-COLUMN RESPONSIVE WORD CARDS GRID */
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
             {filteredWords.map((item) => {
               const st = wordStats[item.id] || {};
@@ -476,6 +487,11 @@ export default function WordBankView({
                           <span className="font-mono-code font-bold text-base text-slate-900 dark:text-white">
                             {item.word}
                           </span>
+                          {item.isCustom && (
+                            <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300">
+                              Personal
+                            </span>
+                          )}
                           {item.difficulty === 'hard' && (
                             <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/80 text-amber-700 dark:text-amber-300">
                               Trap
@@ -518,7 +534,6 @@ export default function WordBankView({
                     )}
                   </div>
 
-                  {/* Card Footer Actions */}
                   <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800/80">
                     <button
                       type="button"

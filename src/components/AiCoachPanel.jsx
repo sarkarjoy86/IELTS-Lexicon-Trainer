@@ -9,18 +9,35 @@ import {
   RefreshCw,
   X,
   WifiOff,
+  Lock,
+  KeyRound,
 } from 'lucide-react';
 import { fetchAiSpellingCoach } from '../utils/geminiCoach';
 import { speakWord } from '../utils/speechEngine';
 
-/**
- * Displays the 4-part Gemini AI Spelling Coach breakdown either inline (during Dictation)
- * or inside a slide-over modal (when clicking "AI Memory Trick" on any word card).
- */
+// Renders **bold** segments returned by Gemini cleanly without raw asterisks
+function renderFormattedText(text) {
+  if (!text || typeof text !== 'string') return text;
+  const parts = text.split(/(\*\*[^*]+\*\*)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith('**') && part.endsWith('**')) {
+      return (
+        <strong key={idx} className="font-bold text-slate-900 dark:text-white">
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
+
 export default function AiCoachPanel({
   item,
   userAttempt = '',
   settings,
+  isVerifiedLogin = false,
+  onRequireLogin,
+  onOpenApiKeyGuide,
   onClose,
   isModal = false,
 }) {
@@ -28,22 +45,26 @@ export default function AiCoachPanel({
   const [coachData, setCoachData] = useState(null);
   const [speakingContext, setSpeakingContext] = useState(false);
 
-  const loadCoaching = async () => {
-    if (!item) return;
+  const loadCoaching = async (bypassCache = false) => {
+    if (!item || !isVerifiedLogin) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     const res = await fetchAiSpellingCoach({
       item,
       userAttempt,
       customApiKey: settings?.customApiKey || '',
+      bypassCache,
     });
     setCoachData(res);
     setLoading(false);
   };
 
   useEffect(() => {
-    loadCoaching();
+    loadCoaching(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [item?.id, userAttempt]);
+  }, [item?.id, userAttempt, isVerifiedLogin, settings?.customApiKey]);
 
   if (!item) return null;
 
@@ -56,7 +77,9 @@ export default function AiCoachPanel({
 
   const handlePlaySentence = () => {
     if (!coachData?.contextSentence) return;
-    const cleanSentence = coachData.contextSentence.replace(/^IELTS[^:]*:\s*/i, '').replace(/^"|"$/g, '');
+    const cleanSentence = coachData.contextSentence
+      .replace(/^IELTS[^:]*:\s*/i, '')
+      .replace(/^"|"$/g, '');
     speakWord(cleanSentence, {
       accent: settings?.accent || 'en-GB',
       rate: settings?.rate || 1.0,
@@ -77,18 +100,21 @@ export default function AiCoachPanel({
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white">
-                AI Spelling Coach: <span className="text-indigo-600 dark:text-indigo-400 font-mono-code">{item.word}</span>
+                AI Spelling Coach:{' '}
+                <span className="text-indigo-600 dark:text-indigo-400 font-mono-code">
+                  {item.word}
+                </span>
               </h3>
-              {coachData && (
+              {isVerifiedLogin && coachData && (
                 <span
                   className={`text-[10px] font-semibold px-2 py-0.5 rounded-full uppercase tracking-wider ${
                     coachData.source === 'gemini-ai'
-                      ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/70 dark:text-indigo-300'
+                      ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/70 dark:text-emerald-200'
                       : 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300 inline-flex items-center gap-1'
                   }`}
                 >
                   {coachData.source === 'gemini-ai' ? (
-                    'Gemini AI Live'
+                    `Gemini AI Live${coachData.modelUsed ? ` (${coachData.modelUsed})` : ''}`
                   ) : (
                     <>
                       <WifiOff className="w-2.5 h-2.5" /> Smart Local Coach
@@ -126,8 +152,35 @@ export default function AiCoachPanel({
         </div>
       </div>
 
-      {/* Loading Skeleton */}
-      {loading ? (
+      {/* Login Gate for Gemini AI API Usage */}
+      {!isVerifiedLogin ? (
+        <div className="rounded-xl bg-white/90 dark:bg-slate-900/90 border border-indigo-200/80 dark:border-indigo-800/70 p-5 text-center space-y-3">
+          <Lock className="w-7 h-7 text-indigo-600 dark:text-indigo-400 mx-auto" />
+          <div className="space-y-1">
+            <h4 className="text-sm font-bold text-slate-900 dark:text-white">
+              Sign In to Unlock Live Gemini AI Spelling Coach
+            </h4>
+            <p className="text-xs text-slate-600 dark:text-slate-300 max-w-md mx-auto leading-relaxed">
+              Sign in with Google or a verified email to get live Gemini AI mistake analysis, custom memory mnemonics, and PC ↔ Mobile cloud progress sync.
+            </p>
+            {item.tip && (
+              <p className="text-xs font-medium text-amber-700 dark:text-amber-300 pt-1">
+                💡 Quick Built-In Tip: {item.tip}
+              </p>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              onClose?.();
+              onRequireLogin?.('Sign in to use Gemini AI Spelling Coach and sync your progress across devices.');
+            }}
+            className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-xs transition cursor-pointer"
+          >
+            Sign In / Create Free Account
+          </button>
+        </div>
+      ) : loading ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 animate-pulse">
           {[1, 2, 3, 4].map((n) => (
             <div
@@ -150,7 +203,7 @@ export default function AiCoachPanel({
                 1. {userAttempt ? 'Exact Mistake Analysis' : 'IELTS Trap Analysis'}
               </div>
               <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
-                {coachData.mistakeAnalysis}
+                {renderFormattedText(coachData.mistakeAnalysis)}
               </p>
             </div>
 
@@ -158,10 +211,10 @@ export default function AiCoachPanel({
             <div className="rounded-xl bg-white/90 dark:bg-slate-900/85 border border-slate-200/80 dark:border-slate-800 p-3.5">
               <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400 mb-1.5">
                 <SplitSquareHorizontal className="w-3.5 h-3.5" />
-                2. Syllables & Pronunciation Tip
+                2. Syllables &amp; Pronunciation Tip
               </div>
               <p className="text-xs sm:text-sm font-medium text-slate-800 dark:text-slate-100 leading-relaxed font-mono-code">
-                {coachData.syllableBreakdown}
+                {renderFormattedText(coachData.syllableBreakdown)}
               </p>
             </div>
 
@@ -172,7 +225,7 @@ export default function AiCoachPanel({
                 3. Memory Trick / Mnemonic
               </div>
               <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
-                {coachData.mnemonic}
+                {renderFormattedText(coachData.mnemonic)}
               </p>
             </div>
 
@@ -198,7 +251,7 @@ export default function AiCoachPanel({
                   </button>
                 </div>
                 <p className="text-xs sm:text-sm italic text-slate-700 dark:text-slate-200 leading-relaxed">
-                  {coachData.contextSentence}
+                  {renderFormattedText(coachData.contextSentence)}
                 </p>
               </div>
             </div>
@@ -206,18 +259,29 @@ export default function AiCoachPanel({
         )
       )}
 
-      {!loading && coachData?.source !== 'gemini-ai' && (
-        <div className="mt-3 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+      {isVerifiedLogin && !loading && coachData?.source !== 'gemini-ai' && (
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
           <span>
-            Generated via built-in IELTS linguistic coach ({coachData.fallbackReason || 'offline/quota guard'}). You can update your Gemini API key in Settings anytime.
+            Fallback Coach active ({coachData?.fallbackReason || 'no key / rate limit'}). Add your own free Gemini API Key for live AI coaching!
           </span>
-          <button
-            type="button"
-            onClick={loadCoaching}
-            className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 hover:underline font-medium shrink-0 ml-2 cursor-pointer"
-          >
-            <RefreshCw className="w-3 h-3" /> Retry API
-          </button>
+          <div className="flex items-center gap-3">
+            {onOpenApiKeyGuide && (
+              <button
+                type="button"
+                onClick={onOpenApiKeyGuide}
+                className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 hover:underline font-bold cursor-pointer"
+              >
+                <KeyRound className="w-3 h-3" /> Get Free API Key
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => loadCoaching(true)}
+              className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300 hover:underline font-medium cursor-pointer"
+            >
+              <RefreshCw className="w-3 h-3" /> Retry
+            </button>
+          </div>
         </div>
       )}
     </div>

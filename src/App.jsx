@@ -11,6 +11,9 @@ import {
   Flame,
   GraduationCap,
   Target,
+  LogIn,
+  Cloud,
+  MailWarning,
 } from 'lucide-react';
 import { useProgressStore } from './hooks/useProgressStore';
 import { IELTS_ACCENTS, PLAYBACK_SPEEDS } from './utils/speechEngine';
@@ -21,23 +24,38 @@ import QuickDrillsView from './components/QuickDrillsView';
 import MistakeBankView from './components/MistakeBankView';
 import SettingsView from './components/SettingsView';
 import AiCoachPanel from './components/AiCoachPanel';
+import AuthModal from './components/AuthModal';
+import StudyPlanModal from './components/StudyPlanModal';
+import CustomWordsImporterModal from './components/CustomWordsImporterModal';
+import ApiKeyGuideModal from './components/ApiKeyGuideModal';
 
 const NAV_ITEMS = [
   { id: 'dashboard', label: 'Dashboard', mobileLabel: 'Home', icon: LayoutDashboard },
-  { id: 'study', label: 'Word Bank (1,200w)', mobileLabel: 'Study', icon: BookOpen },
+  { id: 'study', label: 'Word Bank (1,200w+)', mobileLabel: 'Study', icon: BookOpen },
   { id: 'dictation', label: 'CD-IELTS Dictation', mobileLabel: 'Dictate', icon: Headphones },
   { id: 'drills', label: 'Quick Drills', mobileLabel: 'Drills', icon: Gamepad2 },
   { id: 'mistakes', label: 'Mistake Bank', mobileLabel: 'Mistakes', icon: AlertTriangle },
-  { id: 'settings', label: 'Settings & Audit', mobileLabel: 'Settings', icon: Settings },
+  { id: 'settings', label: 'Settings & Cloud', mobileLabel: 'Settings', icon: Settings },
 ];
 
 export default function App() {
   const {
+    authUser,
+    verifiedUser,
+    syncStatus,
+    setAuthUser,
+    allVocabulary,
+    allCategories,
+    customWords,
+    studyPlan,
     settings,
     wordStats,
     mistakeHistory,
     metrics,
     updateSettings,
+    updateStudyPlan,
+    addPersonalCustomWords,
+    removePersonalCustomWord,
     toggleBookmark,
     toggleMastered,
     recordAttempt,
@@ -48,8 +66,24 @@ export default function App() {
   } = useProgressStore();
 
   const [activeTab, setActiveTab] = useState('dashboard');
-  const [dictationConfig, setDictationConfig] = useState({ mode: 'mix', categoryId: 'all' });
-  const [modalCoachState, setModalCoachState] = useState(null); // { item, attempt }
+  const [dictationConfig, setDictationConfig] = useState({
+    mode: 'smart_mission',
+    categoryId: 'all',
+  });
+
+  // Modals
+  const [modalCoachState, setModalCoachState] = useState(null);
+  const [authModalState, setAuthModalState] = useState({ open: false, reason: '' });
+  const [studyPlanModalOpen, setStudyPlanModalOpen] = useState(false);
+  const [customImporterOpen, setCustomImporterOpen] = useState(false);
+  const [apiKeyGuideOpen, setApiKeyGuideOpen] = useState(false);
+
+  const isVerifiedLogin = Boolean(verifiedUser);
+  const isUnverifiedEmailUser = Boolean(authUser && !verifiedUser);
+
+  const handleRequireLogin = (reason = '') => {
+    setAuthModalState({ open: true, reason });
+  };
 
   const handleStartDictation = (config) => {
     setDictationConfig(config);
@@ -82,7 +116,6 @@ export default function App() {
       ====================================================================== */}
       <aside className="hidden lg:flex lg:flex-col w-68 shrink-0 bg-white dark:bg-slate-900 border-r border-slate-200/80 dark:border-slate-800 h-screen sticky top-0 justify-between p-4">
         <div className="space-y-6">
-          {/* Brand Logo */}
           <div
             onClick={() => setActiveTab('dashboard')}
             className="flex items-center gap-3 px-2 cursor-pointer"
@@ -95,12 +128,11 @@ export default function App() {
                 IELTS Lexicon Pro
               </div>
               <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                CD-IELTS Listening & Spelling
+                CD-IELTS Listening &amp; Spelling
               </div>
             </div>
           </div>
 
-          {/* Primary Navigation */}
           <nav className="space-y-1">
             {NAV_ITEMS.map((nav) => {
               const Icon = nav.icon;
@@ -138,13 +170,17 @@ export default function App() {
           </nav>
         </div>
 
-        {/* PC Bottom Daily Goal & Exam Shortcuts Card */}
+        {/* PC Bottom Clickable Smart Daily Goal Card */}
         <div className="space-y-3">
-          <div className="rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 p-3.5 space-y-2">
+          <div
+            onClick={() => setStudyPlanModalOpen(true)}
+            title="Click to configure your target days or IELTS exam date"
+            className="rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 hover:border-indigo-400 p-3.5 space-y-2 transition cursor-pointer"
+          >
             <div className="flex items-center justify-between text-xs">
               <span className="font-bold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5">
                 <Target className="w-3.5 h-3.5 text-indigo-500" />
-                Daily Goal
+                Daily Goal ({metrics.smartPlan.daysLeft}d)
               </span>
               <span className="font-mono-code font-bold text-indigo-600 dark:text-indigo-400">
                 {metrics.todayPracticed}/{metrics.dailyGoal}
@@ -157,7 +193,9 @@ export default function App() {
               />
             </div>
             <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 pt-0.5">
-              <span>Mastered: {metrics.masteredCount}/{metrics.totalWords}</span>
+              <span>
+                Mastered: {metrics.masteredCount}/{metrics.totalWords}
+              </span>
               <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-semibold">
                 <Flame className="w-3 h-3" /> {metrics.streakDays}d
               </span>
@@ -169,30 +207,28 @@ export default function App() {
       {/* =====================================================================
           MOBILE DEDICATED TOP COMPACT HEADER (< lg)
       ====================================================================== */}
-      <header className="lg:hidden sticky top-0 z-30 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800 px-3.5 py-2.5 flex items-center justify-between">
+      <header className="lg:hidden sticky top-0 z-30 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800 px-3 py-2.5 flex items-center justify-between">
         <div
           onClick={() => setActiveTab('dashboard')}
-          className="flex items-center gap-2 cursor-pointer"
+          className="flex items-center gap-2 cursor-pointer min-w-0"
         >
-          <div className="w-8 h-8 rounded-xl bg-indigo-600 text-white flex items-center justify-center">
+          <div className="w-8 h-8 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0">
             <GraduationCap className="w-4 h-4" />
           </div>
-          <div>
-            <div className="font-extrabold text-xs tracking-tight text-slate-900 dark:text-white leading-tight">
+          <div className="min-w-0">
+            <div className="font-extrabold text-xs tracking-tight text-slate-900 dark:text-white leading-tight truncate">
               IELTS Lexicon
             </div>
             <div className="text-[10px] text-slate-500 dark:text-slate-400">
-              {metrics.masteredCount}/{metrics.totalWords} mastered
+              {metrics.todayPracticed}/{metrics.dailyGoal} today
             </div>
           </div>
         </div>
 
-        {/* Mobile Ergonomic One-Tap Pills (Accent, Speed, Theme, Settings) */}
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={cycleAccent}
-            title="Tap to switch UK / AU / US Accent"
             className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-bold text-slate-800 dark:text-slate-200"
           >
             {currentAccent.flag} {currentAccent.short}
@@ -201,8 +237,7 @@ export default function App() {
           <button
             type="button"
             onClick={cycleRate}
-            title="Tap to switch audio speed"
-            className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-mono-code font-bold text-indigo-600 dark:text-indigo-400"
+            className="px-1.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-mono-code font-bold text-indigo-600 dark:text-indigo-400"
           >
             {settings.rate}x
           </button>
@@ -215,7 +250,7 @@ export default function App() {
             aria-label="Toggle dark mode"
             className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200"
           >
-            {settings.theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            {settings.theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
           </button>
 
           <button
@@ -228,7 +263,37 @@ export default function App() {
                 : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200'
             }`}
           >
-            <Settings className="w-4 h-4" />
+            <Settings className="w-3.5 h-3.5" />
+          </button>
+
+          {/* Corner Sign In / User Avatar Button (Mobile) */}
+          <button
+            type="button"
+            onClick={() => setAuthModalState({ open: true, reason: '' })}
+            className={`px-2 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1 ${
+              isVerifiedLogin
+                ? 'bg-emerald-50 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
+                : isUnverifiedEmailUser
+                  ? 'bg-amber-100 text-amber-800'
+                  : 'bg-indigo-600 text-white'
+            }`}
+          >
+            {isVerifiedLogin ? (
+              <>
+                <Cloud className="w-3 h-3" />
+                <span>Sync</span>
+              </>
+            ) : isUnverifiedEmailUser ? (
+              <>
+                <MailWarning className="w-3 h-3" />
+                <span>Verify</span>
+              </>
+            ) : (
+              <>
+                <LogIn className="w-3 h-3" />
+                <span>Sign In</span>
+              </>
+            )}
           </button>
         </div>
       </header>
@@ -237,14 +302,12 @@ export default function App() {
           MAIN WORKSPACE CANVAS (PC Top Utility Bar + Active View)
       ====================================================================== */}
       <div className="flex-1 min-w-0 flex flex-col">
-        {/* Desktop (PC) Top Utility Bar */}
         <header className="hidden lg:flex items-center justify-between px-7 py-3.5 bg-white/80 dark:bg-slate-900/80 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800 sticky top-0 z-20">
           <div className="flex items-center gap-2 text-sm font-bold text-slate-800 dark:text-slate-200">
             {NAV_ITEMS.find((n) => n.id === activeTab)?.label}
           </div>
 
-          <div className="flex items-center gap-3">
-            {/* Global IELTS Accent Selector */}
+          <div className="flex items-center gap-2.5">
             <div className="inline-flex items-center rounded-xl bg-slate-100 dark:bg-slate-800 p-1">
               {IELTS_ACCENTS.map((acc) => (
                 <button
@@ -262,7 +325,6 @@ export default function App() {
               ))}
             </div>
 
-            {/* Global Audio Speed Selector */}
             <div className="inline-flex items-center rounded-xl bg-slate-100 dark:bg-slate-800 p-1">
               {PLAYBACK_SPEEDS.map((sp) => (
                 <button
@@ -280,13 +342,11 @@ export default function App() {
               ))}
             </div>
 
-            {/* Streak & Accuracy Badge */}
             <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-950/60 border border-amber-200/80 dark:border-amber-800/60 text-xs font-bold text-amber-700 dark:text-amber-300">
               <Flame className="w-3.5 h-3.5" />
               {metrics.streakDays}d • {metrics.overallAccuracy}%
             </div>
 
-            {/* Theme Switcher */}
             <button
               type="button"
               onClick={() =>
@@ -297,36 +357,92 @@ export default function App() {
             >
               {settings.theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
+
+            {/* Corner Sign-In / Cloud Profile Pill (Desktop) */}
+            <button
+              type="button"
+              onClick={() => setAuthModalState({ open: true, reason: '' })}
+              className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+                isVerifiedLogin
+                  ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
+                  : isUnverifiedEmailUser
+                    ? 'bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-200 border border-amber-300'
+                    : 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-2xs'
+              }`}
+            >
+              {isVerifiedLogin ? (
+                <>
+                  {verifiedUser.photoURL ? (
+                    <img
+                      src={verifiedUser.photoURL}
+                      alt=""
+                      className="w-5 h-5 rounded-full object-cover"
+                      referrerPolicy="no-referrer"
+                    />
+                  ) : (
+                    <Cloud className="w-3.5 h-3.5" />
+                  )}
+                  <span className="max-w-[110px] truncate">
+                    {verifiedUser.displayName || verifiedUser.email?.split('@')[0]}
+                  </span>
+                  <span className="text-[10px] opacity-80">
+                    {syncStatus === 'syncing' ? '↻' : '✓'}
+                  </span>
+                </>
+              ) : isUnverifiedEmailUser ? (
+                <>
+                  <MailWarning className="w-3.5 h-3.5" />
+                  <span>Verify Email</span>
+                </>
+              ) : (
+                <>
+                  <LogIn className="w-3.5 h-3.5" />
+                  <span>Sign In</span>
+                </>
+              )}
+            </button>
           </div>
         </header>
 
-        {/* Active View Container (extra bottom padding on mobile for fixed Bottom Nav) */}
         <main className="flex-1 p-3.5 sm:p-5 lg:p-7 pb-24 lg:pb-8 max-w-7xl w-full mx-auto">
           {activeTab === 'dashboard' && (
             <DashboardView
               metrics={metrics}
+              allVocabulary={allVocabulary}
+              allCategories={allCategories}
               wordStats={wordStats}
               settings={settings}
               onNavigate={setActiveTab}
               onStartDictation={handleStartDictation}
               onOpenAiCoach={handleOpenAiCoach}
+              onOpenStudyPlan={() => setStudyPlanModalOpen(true)}
+              onOpenCustomImporter={() => setCustomImporterOpen(true)}
             />
           )}
 
           {activeTab === 'study' && (
             <WordBankView
+              allVocabulary={allVocabulary}
+              allCategories={allCategories}
               wordStats={wordStats}
               settings={settings}
               onToggleBookmark={toggleBookmark}
               onToggleMastered={toggleMastered}
               onOpenAiCoach={handleOpenAiCoach}
               onStartDictation={handleStartDictation}
+              onOpenCustomImporter={() => setCustomImporterOpen(true)}
             />
           )}
 
           {activeTab === 'dictation' && (
             <DictationView
               initialConfig={dictationConfig}
+              allVocabulary={allVocabulary}
+              allCategories={allCategories}
+              dailyGoal={metrics.dailyGoal}
+              isVerifiedLogin={isVerifiedLogin}
+              onRequireLogin={handleRequireLogin}
+              onOpenApiKeyGuide={() => setApiKeyGuideOpen(true)}
               wordStats={wordStats}
               settings={settings}
               onUpdateSettings={updateSettings}
@@ -337,6 +453,7 @@ export default function App() {
 
           {activeTab === 'drills' && (
             <QuickDrillsView
+              allVocabulary={allVocabulary}
               settings={settings}
               onRecordAttempt={recordAttempt}
               onOpenAiCoach={handleOpenAiCoach}
@@ -345,6 +462,7 @@ export default function App() {
 
           {activeTab === 'mistakes' && (
             <MistakeBankView
+              allVocabulary={allVocabulary}
               wordStats={wordStats}
               mistakeHistory={mistakeHistory}
               settings={settings}
@@ -358,6 +476,15 @@ export default function App() {
           {activeTab === 'settings' && (
             <SettingsView
               settings={settings}
+              metrics={metrics}
+              isVerifiedLogin={isVerifiedLogin}
+              authUser={authUser}
+              syncStatus={syncStatus}
+              onRequireLogin={handleRequireLogin}
+              onOpenAuthModal={() => setAuthModalState({ open: true, reason: '' })}
+              onOpenStudyPlan={() => setStudyPlanModalOpen(true)}
+              onOpenCustomImporter={() => setCustomImporterOpen(true)}
+              onOpenApiKeyGuide={() => setApiKeyGuideOpen(true)}
               onUpdateSettings={updateSettings}
               onExportJson={exportProgressJson}
               onImportJson={importProgressJson}
@@ -406,16 +533,61 @@ export default function App() {
         </div>
       </nav>
 
-      {/* Global Slide-Up / Modal Gemini AI Spelling Coach */}
+      {/* Global Modals */}
       {modalCoachState && (
         <AiCoachPanel
           isModal
           item={modalCoachState.item}
           userAttempt={modalCoachState.attempt}
           settings={settings}
+          isVerifiedLogin={isVerifiedLogin}
+          onRequireLogin={handleRequireLogin}
+          onOpenApiKeyGuide={() => {
+            setModalCoachState(null);
+            setApiKeyGuideOpen(true);
+          }}
           onClose={() => setModalCoachState(null)}
         />
       )}
+
+      <AuthModal
+        isOpen={authModalState.open}
+        onClose={() => setAuthModalState({ open: false, reason: '' })}
+        authUser={authUser}
+        onUserUpdated={setAuthUser}
+        reasonMessage={authModalState.reason}
+      />
+
+      <StudyPlanModal
+        isOpen={studyPlanModalOpen}
+        onClose={() => setStudyPlanModalOpen(false)}
+        studyPlan={studyPlan}
+        metrics={metrics}
+        onSavePlan={updateStudyPlan}
+      />
+
+      <CustomWordsImporterModal
+        isOpen={customImporterOpen}
+        onClose={() => setCustomImporterOpen(false)}
+        isVerifiedLogin={isVerifiedLogin}
+        onRequireLogin={handleRequireLogin}
+        onOpenApiKeyGuide={() => setApiKeyGuideOpen(true)}
+        settings={settings}
+        allCategories={allCategories}
+        allVocabulary={allVocabulary}
+        customWords={customWords}
+        onAddAnalyzedWords={addPersonalCustomWords}
+        onRemoveCustomWord={removePersonalCustomWord}
+      />
+
+      <ApiKeyGuideModal
+        isOpen={apiKeyGuideOpen}
+        onClose={() => setApiKeyGuideOpen(false)}
+        currentKey={settings.customApiKey}
+        isLoggedIn={isVerifiedLogin}
+        onRequireLogin={() => handleRequireLogin('Sign in to sync your Gemini API Key across PC and Mobile.')}
+        onSaveKey={(key) => updateSettings({ customApiKey: key })}
+      />
     </div>
   );
 }

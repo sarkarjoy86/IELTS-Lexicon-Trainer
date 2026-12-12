@@ -1,0 +1,33 @@
+rules_version = '2';
+
+// Production-Mode Firestore Security Rules for IELTS Lexicon Trainer
+// Does NOT expire (unlike 30-day Test Mode) and strictly isolates each user's data.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Each authenticated user can ONLY read and write their own profile, progress,
+    // custom words, daily study plan, and synced Gemini API key.
+    match /users/{userId} {
+      allow read, write: if request.auth != null && request.auth.uid == userId;
+
+      match /customWords/{wordId} {
+        allow read, write: if request.auth != null && request.auth.uid == userId;
+      }
+
+      match /history/{entryId} {
+        allow read, write: if request.auth != null && request.auth.uid == userId;
+      }
+    }
+
+    // Shared / Community AI-verified IELTS Vocabulary staging pool
+    // Authenticated users can contribute AI-audited IELTS words and read verified additions.
+    match /sharedVocabulary/{wordId} {
+      allow read: if true;
+      allow create, update: if request.auth != null
+        && request.resource.data.word is string
+        && request.resource.data.word.size() >= 2
+        && request.resource.data.word.size() <= 80;
+      allow delete: if false;
+    }
+  }
+}

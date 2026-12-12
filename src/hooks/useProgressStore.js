@@ -1,7 +1,18 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
-import { VOCABULARY } from '../data/vocabulary';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { VOCABULARY, CATEGORIES } from '../data/vocabulary';
+import { computeSmartStudyPlan } from '../utils/studyPlanner';
+import {
+  isFirebaseConfigured,
+  isUserVerified,
+  subscribeToAuthChanges,
+  fetchCloudUserData,
+  subscribeToCloudUserDoc,
+  saveCloudUserState,
+  savePersonalCustomWordsToCloud,
+  deletePersonalCustomWordFromCloud,
+} from '../utils/firebaseClient';
 
-const STORAGE_KEY = 'ielts_listening_lexicon_v1';
+const STORAGE_KEY = 'ielts_listening_lexicon_v2';
 
 function getTodayKey() {
   const now = new Date();
@@ -11,30 +22,47 @@ function getTodayKey() {
   return `${yyyy}-${mm}-${dd}`;
 }
 
+const DEFAULT_STUDY_PLAN = {
+  mode: 'target_days', // 'target_days' | 'exam_date' | 'manual'
+  targetDays: 30,
+  examDate: '',
+  manualDailyGoal: 25,
+  startDateMs: Date.now(),
+  isConfigured: false,
+};
+
 const DEFAULT_STATE = {
-  wordStats: {}, // { [id]: { attempts, correct, wrong, streak, mastered, bookmarked, lastTypedWrong, lastPracticedAt } }
-  mistakeHistory: [], // [{ id, wordId, word, typed, categoryName, timestamp }]
-  dailyActivity: {}, // { [YYYY-MM-DD]: { practiced: 0, correct: 0 } }
+  wordStats: {},
+  mistakeHistory: [],
+  dailyActivity: {},
+  customWords: [],
+  studyPlan: DEFAULT_STUDY_PLAN,
   settings: {
     accent: 'en-GB',
     rate: 1.0,
     theme: 'dark',
     strictCase: false,
-    dailyGoal: 25,
     autoPlayAudio: true,
     examTimerEnabled: false,
     customApiKey: '',
   },
 };
 
-function loadInitialState() {
+function loadInitialLocalState() {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    // Migrate from v1 if v2 isn't saved yet
+    const raw =
+      localStorage.getItem(STORAGE_KEY) ||
+      localStorage.getItem('ielts_listening_lexicon_v1');
     if (!raw) return DEFAULT_STATE;
     const parsed = JSON.parse(raw);
     return {
       ...DEFAULT_STATE,
       ...parsed,
+      studyPlan: {
+        ...DEFAULT_STUDY_PLAN,
+        ...(parsed.studyPlan || {}),
+      },
       settings: {
         ...DEFAULT_STATE.settings,
         ...(parsed.settings || {}),
@@ -45,10 +73,59 @@ function loadInitialState() {
   }
 }
 
-export function useProgressStore() {
-  const [state, setState] = useState(loadInitialState);
+// Merge local guest stats & cloud stats without losing mastered/bookmarked words
+function mergeWordStats(localMap = {}, cloudMap = {}) {
+  const merged = { ...localMap };
+  for (const [wordId, cStat] of Object.entries(cloudMap)) {
+    const lStat = merged[wordId];
+    if (!lStat) {
+      merged[wordId] = cStat;
+    } else {
+      const newerIsCloud = (cStat.lastPracticedAt || 0) >= (lStat.lastPracticedAt || 0);
+      merged[wordId] = {
+        attempts: Math.max(lStat.attempts || 0, cStat.attempts || 0),
+        correct: Math.max(lStat.correct || 0, cStat.correct || 0),
+        wrong: newerIsCloud ? cStat.wrong || 0 : lStat.wrong || 0,
+        streak: newerIsCloud ? cStat.streak || 0 : lStat.streak || 0,
+        mastered: Boolean(lStat.mastered || cStat.mastered),
+        bookmarked: newerIsCloud ? Boolean(cStat.bookmarked) : Boolean(lStat.bookmarked),
+        lastTypedWrong: newerIsCloud ? cStat.lastTypedWrong || null : lStat.lastTypedWrong || null,
+        lastPracticedAt: Math.max(lStat.lastPracticedAt || 0, cStat.lastPracticedAt || 0),
+      };
+    }
+  }
+  return merged;
+}
 
-  // Persist to localStorage
+function mergeDailyActivity(localDaily = {}, cloudDaily = {}) {
+  const merged = { ...localDaily };
+  for (const [day, cAct] of Object.entries(cloudDaily)) {
+    const lAct = merged[day];
+    if (!lAct) {
+      merged[day] = cAct;
+    } else {
+      merged[day] = {
+        practiced: Math.max(lAct.practiced || 0, cAct.practiced || 0),
+        correct: Math.max(lAct.correct || 0, cAct.correct || 0),
+      };
+    }
+  }
+  return merged;
+}
+
+export function useProgressStore() {
+  const [state, setState] = useState(loadInitialLocalState);
+  const [authUser, setAuthUser] = useState(null);
+  const [authLoading, setAuthLoading] = useState(isFirebaseConfigured);
+  const [syncStatus, setSyncStatus] = useState('local'); // 'local' | 'syncing' | 'synced' | 'error'
+
+  const isHydratingFromCloudRef = useRef(false);
+  const lastRemoteTimestampRef = useRef(0);
+  const saveTimerRef = useRef(null);
+
+  const verifiedUser = isUserVerified(authUser) ? authUser : null;
+
+  // 1. Always keep a fast local cache in localStorage
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
@@ -57,7 +134,7 @@ export function useProgressStore() {
     }
   }, [state]);
 
-  // Apply Dark/Light theme class to <html>
+  // 2. Apply Dark/Light theme class to <html>
   useEffect(() => {
     const root = document.documentElement;
     if (state.settings.theme === 'dark') {
@@ -66,6 +143,181 @@ export function useProgressStore() {
       root.classList.remove('dark');
     }
   }, [state.settings.theme]);
+
+  // 3. Subscribe to Firebase Auth changes (persisted across sessions via browserLocalPersistence)
+  useEffect(() => {
+    const unsub = subscribeToAuthChanges((user) => {
+      setAuthUser(user);
+      setAuthLoading(false);
+    });
+    return () => unsub();
+  }, []);
+
+  // 4. Initial Cloud Hydration + Live Cross-Device Snapshot Listener when Verified User logs in
+  useEffect(() => {
+    if (!verifiedUser) {
+      setSyncStatus('local');
+      return undefined;
+    }
+
+    let cancelled = false;
+    setSyncStatus('syncing');
+
+    (async () => {
+      try {
+        const cloud = await fetchCloudUserData(verifiedUser.uid);
+        if (cancelled) return;
+
+        isHydratingFromCloudRef.current = true;
+        setState((prev) => {
+          const cData = cloud?.baseData || {};
+          const mergedWordStats = mergeWordStats(prev.wordStats, cData.wordStats || {});
+          const mergedDaily = mergeDailyActivity(prev.dailyActivity, cData.dailyActivity || {});
+          const mergedSettings = {
+            ...prev.settings,
+            ...(cData.settings || {}),
+            // Keep non-empty API key from either cloud or local
+            customApiKey: cData.settings?.customApiKey || prev.settings.customApiKey || '',
+          };
+          const mergedPlan = cData.studyPlan?.isConfigured
+            ? { ...DEFAULT_STUDY_PLAN, ...cData.studyPlan }
+            : prev.studyPlan;
+
+          const nextState = {
+            ...prev,
+            wordStats: mergedWordStats,
+            dailyActivity: mergedDaily,
+            mistakeHistory:
+              (cData.mistakeHistory?.length || 0) >= prev.mistakeHistory.length
+                ? cData.mistakeHistory || []
+                : prev.mistakeHistory,
+            customWords: cloud?.customWords || prev.customWords || [],
+            studyPlan: mergedPlan,
+            settings: mergedSettings,
+          };
+
+          // Push merged state back once so any prior guest progress is preserved in cloud
+          saveCloudUserState(verifiedUser.uid, {
+            wordStats: nextState.wordStats,
+            dailyActivity: nextState.dailyActivity,
+            mistakeHistory: nextState.mistakeHistory,
+            studyPlan: nextState.studyPlan,
+            settings: nextState.settings,
+          }).catch(() => {});
+
+          return nextState;
+        });
+
+        setSyncStatus('synced');
+        setTimeout(() => {
+          isHydratingFromCloudRef.current = false;
+        }, 400);
+      } catch (err) {
+        console.warn('Cloud fetch error:', err);
+        if (!cancelled) setSyncStatus('error');
+      }
+    })();
+
+    // Real-time listener for updates made on another device (e.g., Mobile -> PC)
+    const unsubDoc = subscribeToCloudUserDoc(verifiedUser.uid, (remoteDoc) => {
+      const remoteTs = remoteDoc?.clientUpdatedAt || 0;
+      if (remoteTs <= lastRemoteTimestampRef.current) return;
+      lastRemoteTimestampRef.current = remoteTs;
+
+      isHydratingFromCloudRef.current = true;
+      setState((prev) => ({
+        ...prev,
+        wordStats: mergeWordStats(prev.wordStats, remoteDoc.wordStats || {}),
+        dailyActivity: mergeDailyActivity(prev.dailyActivity, remoteDoc.dailyActivity || {}),
+        mistakeHistory: remoteDoc.mistakeHistory || prev.mistakeHistory,
+        studyPlan: remoteDoc.studyPlan
+          ? { ...DEFAULT_STUDY_PLAN, ...remoteDoc.studyPlan }
+          : prev.studyPlan,
+        settings: {
+          ...prev.settings,
+          ...(remoteDoc.settings || {}),
+        },
+      }));
+      setSyncStatus('synced');
+      setTimeout(() => {
+        isHydratingFromCloudRef.current = false;
+      }, 300);
+    });
+
+    return () => {
+      cancelled = true;
+      unsubDoc();
+    };
+  }, [verifiedUser]);
+
+  // 5. Debounced Cloud Save whenever user state mutates locally
+  useEffect(() => {
+    if (!verifiedUser || isHydratingFromCloudRef.current) return undefined;
+
+    setSyncStatus('syncing');
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+
+    saveTimerRef.current = setTimeout(async () => {
+      try {
+        lastRemoteTimestampRef.current = Date.now() + 2000;
+        await saveCloudUserState(verifiedUser.uid, {
+          wordStats: state.wordStats,
+          dailyActivity: state.dailyActivity,
+          mistakeHistory: state.mistakeHistory,
+          studyPlan: state.studyPlan,
+          settings: state.settings,
+        });
+        setSyncStatus('synced');
+      } catch (err) {
+        console.warn('Cloud save failed:', err);
+        setSyncStatus('error');
+      }
+    }, 900);
+
+    return () => {
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    };
+  }, [
+    verifiedUser,
+    state.wordStats,
+    state.dailyActivity,
+    state.mistakeHistory,
+    state.studyPlan,
+    state.settings,
+  ]);
+
+  // Unified Vocabulary = 922 Base Audited Words + User's Personal Custom Words
+  const allVocabulary = useMemo(() => {
+    if (!state.customWords || state.customWords.length === 0) return VOCABULARY;
+    return [...VOCABULARY, ...state.customWords];
+  }, [state.customWords]);
+
+  // Unified Categories = 37 Base Categories + dynamic counts / any custom category
+  const allCategories = useMemo(() => {
+    const map = new Map();
+    CATEGORIES.forEach((c) => {
+      map.set(c.id, { ...c });
+    });
+
+    (state.customWords || []).forEach((cw) => {
+      if (map.has(cw.categoryId)) {
+        const existing = map.get(cw.categoryId);
+        existing.wordCount += 1;
+      } else {
+        map.set(cw.categoryId, {
+          id: cw.categoryId,
+          name: cw.categoryName || 'Personal Custom Vocabulary',
+          group: 'Personal Custom',
+          icon: 'Sparkles',
+          sheetPage: 3,
+          wordCount: 1,
+          isCustomCategory: true,
+        });
+      }
+    });
+
+    return Array.from(map.values());
+  }, [state.customWords]);
 
   const updateSettings = useCallback((patch) => {
     setState((prev) => ({
@@ -76,6 +328,77 @@ export function useProgressStore() {
       },
     }));
   }, []);
+
+  const updateStudyPlan = useCallback((patch) => {
+    setState((prev) => ({
+      ...prev,
+      studyPlan: {
+        ...prev.studyPlan,
+        ...patch,
+        startDateMs: patch.targetDays ? Date.now() : prev.studyPlan.startDateMs,
+        isConfigured: true,
+      },
+    }));
+  }, []);
+
+  const addPersonalCustomWords = useCallback(
+    async (analyzedItems) => {
+      const existingLower = new Set(allVocabulary.map((v) => v.word.toLowerCase()));
+      const now = Date.now();
+      const newEntries = [];
+
+      analyzedItems.forEach((item, idx) => {
+        const cleanWord = (item.word || '').trim();
+        if (!cleanWord || existingLower.has(cleanWord.toLowerCase())) return;
+        existingLower.add(cleanWord.toLowerCase());
+
+        const catId = item.categoryId || 'custom-personal';
+        const id = `custom__${catId}__${cleanWord.toLowerCase().replace(/[^a-z0-9]+/g, '-')}_${now}_${idx}`;
+        newEntries.push({
+          id,
+          index: allVocabulary.length + newEntries.length + 1,
+          word: cleanWord,
+          variants: Array.isArray(item.variants) ? item.variants : [],
+          categoryId: catId,
+          categoryName: item.categoryName || 'Personal Custom Vocabulary',
+          group: 'Personal Custom',
+          difficulty: item.difficulty || 'medium',
+          tip: item.tip || null,
+          isPhrase: cleanWord.includes(' ') || cleanWord.includes('-'),
+          isCustom: true,
+          isQualityIeltsWord: Boolean(item.isQualityIeltsWord),
+          createdAt: now,
+        });
+      });
+
+      if (newEntries.length === 0) return 0;
+
+      setState((prev) => ({
+        ...prev,
+        customWords: [...(prev.customWords || []), ...newEntries],
+      }));
+
+      if (verifiedUser) {
+        await savePersonalCustomWordsToCloud(verifiedUser.uid, newEntries, true);
+      }
+
+      return newEntries.length;
+    },
+    [allVocabulary, verifiedUser]
+  );
+
+  const removePersonalCustomWord = useCallback(
+    async (wordId) => {
+      setState((prev) => ({
+        ...prev,
+        customWords: (prev.customWords || []).filter((w) => w.id !== wordId),
+      }));
+      if (verifiedUser) {
+        await deletePersonalCustomWordFromCloud(verifiedUser.uid, wordId);
+      }
+    },
+    [verifiedUser]
+  );
 
   const toggleBookmark = useCallback((wordId) => {
     setState((prev) => {
@@ -94,6 +417,7 @@ export function useProgressStore() {
           [wordId]: {
             ...existing,
             bookmarked: !existing.bookmarked,
+            lastPracticedAt: Date.now(),
           },
         },
       };
@@ -117,6 +441,7 @@ export function useProgressStore() {
           [wordId]: {
             ...existing,
             mastered: !existing.mastered,
+            lastPracticedAt: Date.now(),
           },
         },
       };
@@ -138,10 +463,7 @@ export function useProgressStore() {
       };
 
       const newStreak = isCorrect ? existing.streak + 1 : 0;
-      // Auto-master after 3 consecutive correct answers (or keep mastered if previously mastered and answered right)
-      const autoMastered = isCorrect
-        ? existing.mastered || newStreak >= 2
-        : false;
+      const autoMastered = isCorrect ? existing.mastered || newStreak >= 2 : false;
 
       const updatedWordStat = {
         ...existing,
@@ -200,6 +522,7 @@ export function useProgressStore() {
             ...existing,
             wrong: 0,
             lastTypedWrong: null,
+            lastPracticedAt: Date.now(),
           },
         },
       };
@@ -221,24 +544,30 @@ export function useProgressStore() {
     if (!parsed || typeof parsed !== 'object' || !parsed.wordStats) {
       throw new Error('Invalid progress backup file.');
     }
-    setState({
+    setState((prev) => ({
       ...DEFAULT_STATE,
       ...parsed,
+      studyPlan: {
+        ...DEFAULT_STUDY_PLAN,
+        ...(parsed.studyPlan || prev.studyPlan),
+      },
       settings: {
         ...DEFAULT_STATE.settings,
         ...(parsed.settings || {}),
       },
-    });
+    }));
   }, []);
 
   const resetAllProgress = useCallback(() => {
     setState((prev) => ({
       ...DEFAULT_STATE,
+      customWords: prev.customWords,
+      studyPlan: prev.studyPlan,
       settings: prev.settings,
     }));
   }, []);
 
-  // Derived analytics metrics
+  // Derived analytics & Smart Study Plan metrics
   const metrics = useMemo(() => {
     const today = getTodayKey();
     const todayStats = state.dailyActivity[today] || { practiced: 0, correct: 0 };
@@ -249,7 +578,7 @@ export function useProgressStore() {
     let totalAttempts = 0;
     let totalCorrect = 0;
 
-    VOCABULARY.forEach((v) => {
+    allVocabulary.forEach((v) => {
       const st = state.wordStats[v.id];
       if (!st) return;
       if (st.mastered) masteredCount++;
@@ -259,7 +588,14 @@ export function useProgressStore() {
       totalCorrect += st.correct || 0;
     });
 
-    // Calculate consecutive daily streak
+    const smartPlan = computeSmartStudyPlan({
+      allVocabulary,
+      wordStats: state.wordStats,
+      studyPlan: state.studyPlan,
+      todayPracticed: todayStats.practiced,
+    });
+
+    // Consecutive daily streak
     let streakDays = 0;
     const cursor = new Date();
     for (let d = 0; d < 365; d++) {
@@ -275,7 +611,6 @@ export function useProgressStore() {
       cursor.setDate(cursor.getDate() - 1);
     }
 
-    // Build last 14 days activity array for heatmap/chart
     const last14Days = [];
     for (let i = 13; i >= 0; i--) {
       const dt = new Date();
@@ -294,12 +629,15 @@ export function useProgressStore() {
       });
     }
 
-    const overallAccuracy = totalAttempts > 0 ? Math.round((totalCorrect / totalAttempts) * 100) : 100;
+    const overallAccuracy =
+      totalAttempts > 0 ? Math.round((totalCorrect / totalAttempts) * 100) : 100;
 
     return {
-      totalWords: VOCABULARY.length,
+      totalWords: allVocabulary.length,
+      baseWordsCount: VOCABULARY.length,
+      customWordsCount: (state.customWords || []).length,
       masteredCount,
-      unlearnedCount: VOCABULARY.length - masteredCount,
+      unlearnedCount: allVocabulary.length - masteredCount,
       bookmarkedCount,
       misspelledWordsCount,
       totalAttempts,
@@ -307,19 +645,32 @@ export function useProgressStore() {
       overallAccuracy,
       todayPracticed: todayStats.practiced,
       todayCorrect: todayStats.correct,
-      dailyGoal: state.settings.dailyGoal || 25,
+      dailyGoal: smartPlan.dailyGoal,
+      smartPlan,
       streakDays,
       last14Days,
     };
-  }, [state]);
+  }, [state, allVocabulary]);
 
   return {
     state,
+    authUser,
+    verifiedUser,
+    authLoading,
+    syncStatus,
+    setAuthUser,
+    allVocabulary,
+    allCategories,
+    customWords: state.customWords || [],
+    studyPlan: state.studyPlan,
     settings: state.settings,
     wordStats: state.wordStats,
     mistakeHistory: state.mistakeHistory,
     metrics,
     updateSettings,
+    updateStudyPlan,
+    addPersonalCustomWords,
+    removePersonalCustomWord,
     toggleBookmark,
     toggleMastered,
     recordAttempt,

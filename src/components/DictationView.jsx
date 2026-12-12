@@ -13,9 +13,9 @@ import {
   Trophy,
   SlidersHorizontal,
 } from 'lucide-react';
-import { CATEGORIES, VOCABULARY } from '../data/vocabulary';
 import { evaluateSpelling } from '../utils/spellingEngine';
 import { speakWord, IELTS_ACCENTS, PLAYBACK_SPEEDS } from '../utils/speechEngine';
+import { buildSmartDailyMissionQueue } from '../utils/studyPlanner';
 import CharDiffVisualizer from './CharDiffVisualizer';
 import AiCoachPanel from './AiCoachPanel';
 
@@ -32,35 +32,38 @@ const EXAM_SECONDS_PER_WORD = 15;
 
 export default function DictationView({
   initialConfig,
+  allVocabulary,
+  allCategories,
+  dailyGoal = 30,
+  isVerifiedLogin = false,
+  onRequireLogin,
+  onOpenApiKeyGuide,
   wordStats,
   settings,
   onUpdateSettings,
   onRecordAttempt,
   onToggleBookmark,
 }) {
-  const [mode, setMode] = useState(initialConfig?.mode || 'mix'); // 'mix' | 'category' | 'traps' | 'mistakes'
-  const [categoryId, setCategoryId] = useState(initialConfig?.categoryId || 'studying-at-college-university');
+  const [mode, setMode] = useState(initialConfig?.mode || 'smart_mission'); // 'smart_mission' | 'mix' | 'category' | 'traps' | 'mistakes'
+  const [categoryId, setCategoryId] = useState(
+    initialConfig?.categoryId && initialConfig.categoryId !== 'all'
+      ? initialConfig.categoryId
+      : 'studying-at-college-university'
+  );
   const [queue, setQueue] = useState([]);
   const [currentIndex, setCurrentIndex] = useState(0);
 
   const [typed, setTyped] = useState('');
-  const [result, setResult] = useState(null); // output of evaluateSpelling
+  const [result, setResult] = useState(null);
   const [showHint, setShowHint] = useState(false);
   const [showAiCoach, setShowAiCoach] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
-
-  // Muscle-memory correction field after a wrong attempt
   const [reinforceText, setReinforceText] = useState('');
-
-  // Session stats
   const [sessionStats, setSessionStats] = useState({ answered: 0, correct: 0, streak: 0 });
-
-  // Optional Exam Timer
   const [timeLeft, setTimeLeft] = useState(EXAM_SECONDS_PER_WORD);
 
   const inputRef = useRef(null);
 
-  // Sync external launch config (e.g. clicking "Dictate" from Dashboard or Word Bank)
   useEffect(() => {
     if (initialConfig?.mode) {
       setMode(initialConfig.mode);
@@ -70,24 +73,35 @@ export default function DictationView({
     }
   }, [initialConfig]);
 
-  // Build practice queue whenever mode or category changes
   const buildQueue = useCallback(() => {
-    let pool = [];
-    if (mode === 'category') {
-      pool = VOCABULARY.filter((v) => v.categoryId === categoryId);
+    let finalQueue = [];
+
+    if (mode === 'smart_mission') {
+      finalQueue = buildSmartDailyMissionQueue({
+        allVocabulary,
+        wordStats,
+        dailyGoal,
+      });
+    } else if (mode === 'category') {
+      const pool = allVocabulary.filter((v) => v.categoryId === categoryId);
+      finalQueue = shuffleArray(pool).slice(0, 30);
     } else if (mode === 'traps') {
-      pool = VOCABULARY.filter((v) => v.difficulty === 'hard' || wordStats[v.id]?.bookmarked);
+      const pool = allVocabulary.filter(
+        (v) => v.difficulty === 'hard' || wordStats[v.id]?.bookmarked || v.isCustom
+      );
+      finalQueue = shuffleArray(pool).slice(0, 25);
     } else if (mode === 'mistakes') {
-      pool = VOCABULARY.filter((v) => (wordStats[v.id]?.wrong || 0) > 0 && !wordStats[v.id]?.mastered);
-      // Sort highest error count first (spaced repetition priority)
+      const pool = allVocabulary.filter(
+        (v) => (wordStats[v.id]?.wrong || 0) > 0 && !wordStats[v.id]?.mastered
+      );
       pool.sort((a, b) => (wordStats[b.id]?.wrong || 0) - (wordStats[a.id]?.wrong || 0));
+      finalQueue = pool.slice(0, 30);
     } else {
-      // Smart mix prioritizing unmastered words
-      const unmastered = VOCABULARY.filter((v) => !wordStats[v.id]?.mastered);
-      pool = unmastered.length >= 20 ? unmastered : VOCABULARY;
+      const unmastered = allVocabulary.filter((v) => !wordStats[v.id]?.mastered);
+      const pool = unmastered.length >= 20 ? unmastered : allVocabulary;
+      finalQueue = shuffleArray(pool).slice(0, 25);
     }
 
-    const finalQueue = mode === 'mistakes' ? pool.slice(0, 30) : shuffleArray(pool).slice(0, 25);
     setQueue(finalQueue);
     setCurrentIndex(0);
     setTyped('');
@@ -97,13 +111,12 @@ export default function DictationView({
     setReinforceText('');
     setSessionStats({ answered: 0, correct: 0, streak: 0 });
     setTimeLeft(EXAM_SECONDS_PER_WORD);
-  }, [mode, categoryId, wordStats]);
+  }, [mode, categoryId, allVocabulary, wordStats, dailyGoal]);
 
-  // Rebuild queue ONLY when mode or categoryId changes (not on every wordStats update mid-session!)
   useEffect(() => {
     buildQueue();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, categoryId]);
+  }, [mode, categoryId, allVocabulary.length]);
 
   const currentItem = queue[currentIndex] || null;
   const isSessionFinished = queue.length > 0 && currentIndex >= queue.length;
@@ -122,7 +135,6 @@ export default function DictationView({
     [currentItem, settings.accent, settings.rate]
   );
 
-  // Auto-play audio & focus input whenever moving to a new word
   useEffect(() => {
     if (currentItem && !result && !isSessionFinished) {
       inputRef.current?.focus();
@@ -135,9 +147,9 @@ export default function DictationView({
   }, [currentItem, result, isSessionFinished, settings.autoPlayAudio, playCurrentAudio]);
 
   const handleSubmit = useCallback(
-    (forcedTimeout = false) => {
+    () => {
       if (!currentItem || result) return;
-      const evalRes = evaluateSpelling(forcedTimeout ? typed : typed, currentItem, {
+      const evalRes = evaluateSpelling(typed, currentItem, {
         strictCase: settings.strictCase,
       });
       setResult(evalRes);
@@ -149,12 +161,11 @@ export default function DictationView({
         streak: evalRes.isCorrect ? prev.streak + 1 : 0,
       }));
 
-      // Automatically open Gemini AI Spelling Coach when a word is misspelled!
-      if (!evalRes.isCorrect) {
+      if (!evalRes.isCorrect && isVerifiedLogin) {
         setShowAiCoach(true);
       }
     },
-    [currentItem, result, typed, settings.strictCase, onRecordAttempt]
+    [currentItem, result, typed, settings.strictCase, onRecordAttempt, isVerifiedLogin]
   );
 
   const handleNextWord = useCallback(() => {
@@ -166,11 +177,10 @@ export default function DictationView({
     setCurrentIndex((idx) => idx + 1);
   }, []);
 
-  // Optional Exam Timer tick
   useEffect(() => {
     if (!settings.examTimerEnabled || !currentItem || result || isSessionFinished) return;
     if (timeLeft <= 0) {
-      handleSubmit(true);
+      handleSubmit();
       return;
     }
     const timer = setInterval(() => {
@@ -179,7 +189,6 @@ export default function DictationView({
     return () => clearInterval(timer);
   }, [settings.examTimerEnabled, currentItem, result, isSessionFinished, timeLeft, handleSubmit]);
 
-  // PC Keyboard-first shortcuts (Alt+R / Ctrl+Space to replay, Alt+H hint, Alt+A AI Coach, Alt+B Bookmark, Enter next)
   useEffect(() => {
     const onKeyDown = (e) => {
       if ((e.altKey && e.key.toLowerCase() === 'r') || (e.ctrlKey && e.code === 'Space')) {
@@ -195,7 +204,6 @@ export default function DictationView({
         e.preventDefault();
         onToggleBookmark(currentItem.id);
       } else if (e.key === 'Enter' && result) {
-        // Allow pressing Enter anywhere after checking to advance to next word
         if (document.activeElement?.dataset?.reinforce === 'true') {
           if (reinforceText.trim().toLowerCase() === currentItem?.word.toLowerCase()) {
             e.preventDefault();
@@ -211,7 +219,6 @@ export default function DictationView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [playCurrentAudio, result, handleNextWord, currentItem, onToggleBookmark, reinforceText]);
 
-  // Build masked hint (e.g., "a _ _ o m _ _ _ _ _ _ _ n (13 chars)")
   const maskedHint = currentItem
     ? currentItem.word
         .split('')
@@ -225,14 +232,13 @@ export default function DictationView({
 
   return (
     <div className="max-w-4xl mx-auto space-y-4">
-      {/* Mode & Audio Exam Controls Header */}
       <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 p-3.5 sm:p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2.5">
-          {/* Practice Mode Tabs */}
           <div className="flex flex-wrap items-center gap-1.5">
             {[
-              { id: 'mix', label: 'Random IELTS Mix' },
+              { id: 'smart_mission', label: `Today's Mission (${dailyGoal})` },
               { id: 'category', label: 'By Category' },
+              { id: 'mix', label: 'Random Mix' },
               { id: 'traps', label: 'Hard Traps' },
               { id: 'mistakes', label: 'Mistakes Only' },
             ].map((tab) => (
@@ -251,7 +257,6 @@ export default function DictationView({
             ))}
           </div>
 
-          {/* Exam Timer Toggle */}
           <button
             type="button"
             onClick={() => onUpdateSettings({ examTimerEnabled: !settings.examTimerEnabled })}
@@ -266,7 +271,6 @@ export default function DictationView({
           </button>
         </div>
 
-        {/* Category Dropdown (when By Category is active) + Accent & Speed Quick Bar */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
           {mode === 'category' ? (
             <select
@@ -275,7 +279,7 @@ export default function DictationView({
               aria-label="Choose category for dictation"
               className="py-2 px-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs sm:text-sm font-semibold text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
             >
-              {CATEGORIES.map((cat) => (
+              {allCategories.map((cat) => (
                 <option key={cat.id} value={cat.id}>
                   {cat.name} ({cat.wordCount} words)
                 </option>
@@ -285,12 +289,13 @@ export default function DictationView({
             <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
               <SlidersHorizontal className="w-3.5 h-3.5 text-indigo-500" />
               <span>
-                Computer-Delivered IELTS Simulation (Auto-correct & browser spellcheck disabled)
+                {mode === 'smart_mission'
+                  ? 'Smart Mission: Mistakes + Traps + Balanced Round-Robin across all categories'
+                  : 'CD-IELTS Exam Simulation (Auto-correct & browser spellcheck disabled)'}
               </span>
             </div>
           )}
 
-          {/* Quick Accent & Speed Switcher */}
           <div className="flex items-center gap-2 flex-wrap">
             <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-800 p-0.5">
               {IELTS_ACCENTS.map((acc) => (
@@ -329,7 +334,6 @@ export default function DictationView({
         </div>
       </div>
 
-      {/* Empty Mistakes State */}
       {queue.length === 0 ? (
         <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 p-10 text-center space-y-3">
           <div className="w-12 h-12 rounded-2xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 flex items-center justify-center mx-auto">
@@ -339,25 +343,24 @@ export default function DictationView({
             Zero Active Mistakes in Your Queue!
           </h3>
           <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-            You haven&apos;t missed any unmastered words yet, or you&apos;ve cleared your Mistake Bank. Switch to Random IELTS Mix or Hard Traps to test yourself!
+            Switch to Today&apos;s Mission or Hard Traps to continue your IELTS preparation!
           </p>
           <button
             type="button"
-            onClick={() => setMode('traps')}
+            onClick={() => setMode('smart_mission')}
             className="px-4 py-2.5 rounded-xl bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700 transition cursor-pointer"
           >
-            Practice Hard IELTS Traps
+            Start Today&apos;s Smart Mission
           </button>
         </div>
       ) : isSessionFinished ? (
-        /* SESSION SUMMARY SCREEN */
         <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 p-6 sm:p-8 text-center space-y-5">
           <div className="w-14 h-14 rounded-2xl bg-indigo-600 text-white flex items-center justify-center mx-auto shadow-md">
             <Trophy className="w-7 h-7" />
           </div>
           <div>
             <h2 className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white">
-              Dictation Set Complete!
+              {mode === 'smart_mission' ? "Today's Smart Mission Complete!" : 'Dictation Set Complete!'}
             </h2>
             <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
               You scored {sessionStats.correct} / {sessionStats.answered} (
@@ -375,7 +378,7 @@ export default function DictationView({
               className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm transition cursor-pointer"
             >
               <RotateCcw className="w-4 h-4" />
-              Start New Set
+              Start Next Set
             </button>
             {sessionStats.correct < sessionStats.answered && (
               <button
@@ -395,18 +398,21 @@ export default function DictationView({
           </div>
         </div>
       ) : (
-        /* ACTIVE COMPUTER-BASED IELTS DICTATION CONSOLE */
         <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 p-4 sm:p-7 shadow-xs space-y-5">
-          {/* Progress Bar + Session Counters */}
           <div className="space-y-2">
             <div className="flex items-center justify-between text-xs">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <span className="font-bold text-slate-800 dark:text-slate-200">
-                  Question {currentIndex + 1} of {queue.length}
+                  Word {currentIndex + 1} of {queue.length}
                 </span>
                 <span className="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-medium">
                   {currentItem.categoryName}
                 </span>
+                {currentItem.isCustom && (
+                  <span className="px-2 py-0.5 rounded-full bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-bold text-[10px]">
+                    Personal
+                  </span>
+                )}
               </div>
 
               <div className="flex items-center gap-3 font-semibold">
@@ -435,7 +441,6 @@ export default function DictationView({
             </div>
           </div>
 
-          {/* Audio Play Centerpiece */}
           <div className="flex flex-col items-center justify-center py-3 sm:py-5 space-y-3">
             <div className="flex items-center gap-3">
               <button
@@ -485,12 +490,11 @@ export default function DictationView({
             )}
           </div>
 
-          {/* Exam Typing Input Form (Zero Mobile Autocorrect / Spellcheck) */}
           <form
             onSubmit={(e) => {
               e.preventDefault();
               if (!result) {
-                handleSubmit(false);
+                handleSubmit();
               } else {
                 handleNextWord();
               }
@@ -536,7 +540,6 @@ export default function DictationView({
               </button>
             </div>
 
-            {/* Action Buttons */}
             <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5">
               {!result ? (
                 <button
@@ -569,7 +572,6 @@ export default function DictationView({
             </div>
           </form>
 
-          {/* EVALUATION FEEDBACK BANNER + CHARACTER DIFF + AI COACH */}
           {result && (
             <div className="space-y-4 pt-2 animate-in fade-in duration-150">
               {result.isCorrect ? (
@@ -604,19 +606,18 @@ export default function DictationView({
                     </span>
                     {currentItem.variants?.length > 0 && (
                       <span className="text-xs text-slate-500 dark:text-slate-400">
-                        Also accepted: <code className="font-mono-code">{currentItem.variants.join(', ')}</code>
+                        Also accepted:{' '}
+                        <code className="font-mono-code">{currentItem.variants.join(', ')}</code>
                       </span>
                     )}
                   </div>
 
-                  {/* Smart Character-Level Mistake Checker */}
                   <CharDiffVisualizer
                     typed={typed}
                     target={result.closestTarget || currentItem.word}
                     diff={result.diff}
                   />
 
-                  {/* Muscle-Memory Retype Reinforcement Box */}
                   <div className="rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 p-3 flex flex-col sm:flex-row sm:items-center gap-2.5">
                     <span className="text-xs font-semibold text-slate-600 dark:text-slate-300 shrink-0">
                       ✍️ Muscle-Memory Fix: Retype{' '}
@@ -644,19 +645,20 @@ export default function DictationView({
                 </div>
               )}
 
-              {/* Gemini AI Spelling Coach Breakdown */}
               {showAiCoach && (
                 <AiCoachPanel
                   item={currentItem}
                   userAttempt={result.isCorrect ? '' : typed}
                   settings={settings}
+                  isVerifiedLogin={isVerifiedLogin}
+                  onRequireLogin={onRequireLogin}
+                  onOpenApiKeyGuide={onOpenApiKeyGuide}
                   onClose={() => setShowAiCoach(false)}
                 />
               )}
             </div>
           )}
 
-          {/* PC Keyboard Shortcuts Footer Hint */}
           <div className="hidden lg:flex items-center justify-between pt-3 border-t border-slate-100 dark:border-slate-800 text-[11px] text-slate-400">
             <span className="inline-flex items-center gap-1.5">
               <Keyboard className="w-3.5 h-3.5" />
