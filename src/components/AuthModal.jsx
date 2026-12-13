@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Mail,
   Lock,
@@ -14,6 +14,7 @@ import {
 import {
   isFirebaseConfigured,
   isUserVerified,
+  prewarmGoogleAuth,
   signInWithGoogleAccount,
   registerWithEmail,
   loginWithEmail,
@@ -38,6 +39,12 @@ export default function AuthModal({
   const [errorMsg, setErrorMsg] = useState('');
   const [infoMsg, setInfoMsg] = useState('');
 
+  useEffect(() => {
+    if (isOpen) {
+      prewarmGoogleAuth();
+    }
+  }, [isOpen]);
+
   if (!isOpen) return null;
 
   const needsEmailVerification = authUser && !isUserVerified(authUser);
@@ -49,7 +56,10 @@ export default function AuthModal({
       return 'Incorrect email or password.';
     }
     if (code === 'auth/weak-password') return 'Password must be at least 6 characters.';
-    if (code === 'auth/popup-closed-by-user') return 'Google sign-in popup was closed.';
+    if (code === 'auth/popup-blocked') {
+      return 'Your browser blocked the Google Sign-In popup. Click the "Pop-up blocked" icon in your address bar → Allow pop-ups, then click Continue with Google again (or sign in with Email below).';
+    }
+    if (code === 'auth/popup-closed-by-user') return 'Google sign-in popup was closed before completing.';
     if (code === 'auth/too-many-requests') return 'Too many attempts. Please wait a minute and try again.';
     return err?.message || 'Authentication failed.';
   };

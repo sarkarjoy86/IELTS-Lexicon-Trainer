@@ -1,16 +1,17 @@
 // Firebase Authentication & Production Cloud Firestore Client
-// Designed with persistent local auth cache (browserLocalPersistence) and
-// a clean, Flutter-compatible Firestore document schema.
+// Designed with persistent local auth cache (indexedDB + browserLocalPersistence),
+// proactive popup iframe pre-warming (prevents Chrome gesture-timeout popup blocks),
+// and a clean, Flutter-compatible Firestore document schema.
 
 import { initializeApp, getApps } from 'firebase/app';
 import {
   getAuth,
-  setPersistence,
+  initializeAuth,
+  indexedDBLocalPersistence,
   browserLocalPersistence,
+  browserPopupRedirectResolver,
   GoogleAuthProvider,
   signInWithPopup,
-  signInWithRedirect,
-  getRedirectResult,
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
   sendEmailVerification,
@@ -51,15 +52,46 @@ let auth = null;
 let db = null;
 let googleProvider = null;
 
+/**
+ * Proactively initializes Firebase's hidden OAuth handler iframe BEFORE the user clicks
+ * "Continue with Google". Without this, desktop Chrome waits 2-5s for the iframe network
+ * fetch on the first click, causing Chrome's transient user activation to expire and
+ * wrongly triggering `auth/popup-blocked`.
+ */
+export function prewarmGoogleAuth() {
+  try {
+    if (auth && auth._popupRedirectResolver && typeof auth._popupRedirectResolver._initialize === 'function') {
+      auth._popupRedirectResolver._initialize(auth).catch(() => {});
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
 if (isFirebaseConfigured) {
   try {
-    app = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
-    auth = getAuth(app);
-    // Persist credentials in browser cache until explicit Sign Out (PC & Mobile)
-    setPersistence(auth, browserLocalPersistence).catch(() => {});
+    const existingApps = getApps();
+    app = existingApps.length > 0 ? existingApps[0] : initializeApp(firebaseConfig);
+
+    // Use initializeAuth with persistent local storage & explicit popup resolver
+    try {
+      auth = initializeAuth(app, {
+        persistence: [indexedDBLocalPersistence, browserLocalPersistence],
+        popupRedirectResolver: browserPopupRedirectResolver,
+      });
+    } catch {
+      // Fallback if auth was already initialized during HMR
+      auth = getAuth(app);
+    }
+
     db = getFirestore(app);
     googleProvider = new GoogleAuthProvider();
     googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+    // Pre-warm the popup iframe immediately after page load
+    if (typeof window !== 'undefined') {
+      setTimeout(() => prewarmGoogleAuth(), 300);
+    }
   } catch (err) {
     console.error('Firebase initialization error:', err);
   }
@@ -83,15 +115,6 @@ export function subscribeToAuthChanges(callback) {
     callback(null);
     return () => {};
   }
-  // Complete any pending Google Redirect sign-in seamlessly on page return
-  getRedirectResult(auth)
-    .then((result) => {
-      if (result?.user) {
-        ensureUserProfileDoc(result.user).catch(() => {});
-      }
-    })
-    .catch(() => {});
-
   return onAuthStateChanged(auth, (user) => {
     callback(user);
   });
@@ -101,21 +124,14 @@ export async function signInWithGoogleAccount() {
   if (!auth || !googleProvider) {
     throw new Error('Firebase is not configured yet. Add VITE_FIREBASE_* keys in .env / Vercel.');
   }
-  try {
-    const cred = await signInWithPopup(auth, googleProvider);
-    await ensureUserProfileDoc(cred.user);
-    return { user: cred.user, redirected: false };
-  } catch (err) {
-    // If browser blocks popups (Chrome/Brave/Safari/Mobile), automatically use full-page redirect
-    if (
-      err?.code === 'auth/popup-blocked' ||
-      err?.code === 'auth/operation-not-supported-in-this-environment'
-    ) {
-      await signInWithRedirect(auth, googleProvider);
-      return { user: null, redirected: true };
-    }
-    throw err;
-  }
+  // Popup works reliably across vercel.app <-> firebaseapp.com regardless of Chrome's
+  // third-party storage partitioning (which breaks cross-domain signInWithRedirect).
+  const cred = await signInWithPopup(auth, googleProvider, browserPopupRedirectResolver);
+  // Don't block login UI if Firestore profile write takes a moment
+  ensureUserProfileDoc(cred.user).catch((err) => {
+    console.warn('Profile doc sync warning:', err);
+  });
+  return { user: cred.user, redirected: false };
 }
 
 export async function registerWithEmail({ fullName, email, password }) {
@@ -126,7 +142,6 @@ export async function registerWithEmail({ fullName, email, password }) {
   if (fullName && fullName.trim()) {
     await updateProfile(cred.user, { displayName: fullName.trim() });
   }
-  // Send verification link to user's Gmail/email inbox
   await sendEmailVerification(cred.user);
   return cred.user;
 }
@@ -138,7 +153,7 @@ export async function loginWithEmail({ email, password }) {
   const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
   await cred.user.reload();
   if (isUserVerified(cred.user)) {
-    await ensureUserProfileDoc(cred.user);
+    ensureUserProfileDoc(cred.user).catch(() => {});
   }
   return cred.user;
 }
@@ -153,7 +168,7 @@ export async function refreshCurrentUserVerification() {
   await auth.currentUser.reload();
   const refreshed = auth.currentUser;
   if (isUserVerified(refreshed)) {
-    await ensureUserProfileDoc(refreshed);
+    ensureUserProfileDoc(refreshed).catch(() => {});
   }
   return refreshed;
 }
@@ -170,10 +185,6 @@ export async function logoutUser() {
 
 // ============================================================================
 // CLOUD FIRESTORE DATABASE OPERATIONS (FLUTTER-COMPATIBLE SCHEMA)
-// Structure:
-//   users/{uid} -> { profile, settings, wordStats, dailyActivity, mistakeHistory, updatedAt }
-//   users/{uid}/customWords/{wordId} -> { id, word, categoryId, categoryName, variants, difficulty, tip, createdAt }
-//   sharedVocabulary/{wordId} -> community/global staging pool of AI-verified high-quality IELTS words
 // ============================================================================
 
 async function ensureUserProfileDoc(user) {
@@ -202,7 +213,6 @@ export async function fetchCloudUserData(uid) {
   const snap = await getDoc(userRef);
   const baseData = snap.exists() ? snap.data() : null;
 
-  // Fetch personal custom words subcollection
   const customCol = collection(db, 'users', uid, 'customWords');
   const customSnap = await getDocs(customCol);
   const customWords = [];
@@ -257,7 +267,6 @@ export async function savePersonalCustomWordsToCloud(uid, wordsArray, contribute
       createdAt: w.createdAt || Date.now(),
     });
 
-    // Optionally store Gemini-verified high-quality IELTS words into global sharedVocabulary pool
     if (contributeQualityToShared && w.isQualityIeltsWord) {
       const globalId = w.word.toLowerCase().replace(/[^a-z0-9]+/g, '-');
       const sharedRef = doc(db, 'sharedVocabulary', globalId);
@@ -273,9 +282,7 @@ export async function savePersonalCustomWordsToCloud(uid, wordsArray, contribute
           updatedAt: serverTimestamp(),
         },
         { merge: true }
-      ).catch(() => {
-        // Ignore if shared write fails
-      });
+      ).catch(() => {});
     }
   });
 
